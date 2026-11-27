@@ -13,12 +13,14 @@ $| = 1;
 
 my @DispatchConnect = ("dbi:Pg:", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
 my @RunConnect      = ("dbi:Pg:", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 0, PrintError => 0, AutoCommit => 1});
-# keepalives_idle/interval/count bound how long the periodic keepalive
-# query below can block the single-threaded main loop if the connection
-# was silently dropped (no FIN/RST, e.g. NAT/firewall idle eviction):
-# without them, a half-open socket only fails after the kernel's TCP
-# retransmission timeout (~15 minutes by default).
-my @LISTENConnect   = ("dbi:Pg:keepalives=1;keepalives_idle=30;keepalives_interval=10;keepalives_count=3", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
+# connect_timeout and tcp_user_timeout (libpq 12+) bound how long
+# (re)connecting or the periodic keepalive query below can block the
+# single-threaded main loop if the network path was silently dropped
+# (no FIN/RST, e.g. NAT/firewall idle eviction): without them, a
+# connect or unacknowledged send only fails after the kernel's TCP
+# timeouts (~2 and ~15 minutes by default). keepalives_* additionally
+# detect a dead connection while it is idle.
+my @LISTENConnect   = ("dbi:Pg:keepalives=1;keepalives_idle=30;keepalives_interval=10;keepalives_count=3;connect_timeout=5;tcp_user_timeout=30000", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
 my $LISTENName = 'cron.Dispatch()';
 
 # The LISTEN connection sits idle - no bytes sent or received - for as
