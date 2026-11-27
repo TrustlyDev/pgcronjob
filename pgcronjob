@@ -140,6 +140,32 @@ sub FinishDisconnect {
     return 1; #OK, finished and disconnected
 }
 
+# ProcessIDs whose cron.Disable_Process() call failed, mapped to when to
+# retry it. Their RunAtTime stays set in cron.Processes, so Dispatch()
+# won't hand them out again; if we just gave up, they would neither run
+# nor be disabled until the daemon restarts.
+my $PendingDisable = {};
+my $DisableRetryInterval = 10;
+
+sub DisableProcess {
+    my $ProcessID = shift;
+    if (eval { $Disable_Process->execute($ProcessID); 1 }) {
+        delete $PendingDisable->{$ProcessID};
+        return 1;
+    }
+    my $PgState = $Disable_Process->state // '';
+    if ($PgState eq 'P0002') {
+        # no_data_found from INTO STRICT: the ProcessID has been deleted
+        # from cron.Processes, so there is nothing left to disable.
+        delete $PendingDisable->{$ProcessID};
+        tprint("ProcessID $ProcessID no longer exists, not disabling it");
+        return 1;
+    }
+    $PendingDisable->{$ProcessID} = time() + $DisableRetryInterval;
+    tprint("Unable to disable ProcessID $ProcessID, retrying in $DisableRetryInterval seconds: PgErr=" . ($Disable_Process->err // '') . " PgState=$PgState");
+    return 0;
+}
+
 # CheckErr checks if a non-true $ReturnValue was due to a database error or not.
 sub CheckErr {
     my ($ReturnValue, $ProcessID) = @_;
@@ -205,12 +231,7 @@ sub CheckErr {
         $$RunAtTime = time() + $$RetryOnError;
     } else {
         delete $Processes->{$ProcessID};
-        # Same reasoning as above: cron.Disable_Process() requires the
-        # ProcessID to still exist, so don't let a failure here be fatal
-        # either - we've already removed it from $Processes above.
-        unless (eval { $Disable_Process->execute($ProcessID); 1 }) {
-            tprint("Unable to disable ProcessID $ProcessID, continuing anyway: $@");
-        }
+        DisableProcess($ProcessID);
     }
 
     return 0;
@@ -310,6 +331,11 @@ for (;;) {
             } else {
                 delete $Processes->{$ProcessID};
             }
+        }
+    }
+    foreach my $ProcessID (keys %{$PendingDisable}) {
+        if ($PendingDisable->{$ProcessID} <= $CurrentTime) {
+            DisableProcess($ProcessID);
         }
     }
     # The LISTEN connection is just a low-latency nice-to-have on top of
