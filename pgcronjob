@@ -172,7 +172,7 @@ sub CheckErr {
     # whole daemon, e.g. if the ProcessID has meanwhile disappeared from
     # cron.Processes (cron.Log_Error's INSERT would then fail its FK
     # constraint).
-    my $LogErrorFailed;
+    my $ProcessDeleted;
     unless (eval { $Log_Error->execute(
         $ProcessID,
         $Process->{DatabaseHandle}->{pg_pid},
@@ -182,17 +182,18 @@ sub CheckErr {
         "$FileName line $Line",
         $$RetryOnError
     ); 1 }) {
-        $LogErrorFailed = 1;
+        # 23503 = foreign_key_violation, i.e. the ProcessID has been
+        # deleted from cron.Processes. Any other failure (timeout, lock,
+        # deadlock, ...) is transient, so handle the job as usual below.
+        $ProcessDeleted = ($Log_Error->state // '') eq '23503';
         tprint("Unable to log error for ProcessID $ProcessID, continuing anyway: $@ (original error: PgErr=$PgErr PgState=$PgState PgErrStr=$PgErrStr)");
     }
 
     FinishDisconnect($ProcessID);
 
-    if ($LogErrorFailed) {
-        # Log_Error's INSERT failing most likely means the ProcessID
-        # above has been deleted from cron.Processes - retrying it or
-        # trying to disable it would just repeat the same failure
-        # forever, so simply drop it from memory.
+    if ($ProcessDeleted) {
+        # Retrying it or trying to disable it would just repeat the same
+        # failure forever, so simply drop it from memory.
         delete $Processes->{$ProcessID};
     } elsif ($PgState eq '40P01') {
         # deadlock detected, always retry since a deadlock is normal
