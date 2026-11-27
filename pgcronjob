@@ -187,8 +187,9 @@ sub CheckErr {
         # 23503 = foreign_key_violation, i.e. the ProcessID has been
         # deleted from cron.Processes. Any other failure (timeout, lock,
         # deadlock, ...) is transient, so handle the job as usual below.
+        # Only log error codes: error messages can contain row data.
         $ProcessDeleted = ($Log_Error->state // '') eq '23503';
-        tprint("Unable to log error for ProcessID $ProcessID, continuing anyway: $@ (original error: PgErr=$PgErr PgState=$PgState PgErrStr=$PgErrStr)");
+        tprint("Unable to log error for ProcessID $ProcessID, continuing anyway: PgErr=" . ($Log_Error->err // '') . " PgState=" . ($Log_Error->state // '') . " (original error: PgErr=$PgErr PgState=$PgState)");
     }
 
     FinishDisconnect($ProcessID);
