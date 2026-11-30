@@ -1,5 +1,4 @@
-DROP FUNCTION IF EXISTS cron.Dispatch();
-CREATE FUNCTION cron.Dispatch(OUT RunProcessID integer, OUT Function text, OUT RunInSeconds numeric, OUT MaxProcesses integer, OUT ConnectionPoolID integer, OUT RetryOnError numeric)
+CREATE OR REPLACE FUNCTION cron.Dispatch(OUT RunProcessID integer, OUT RunInSeconds numeric, OUT MaxProcesses integer, OUT ConnectionPoolID integer, OUT RetryOnError numeric)
 RETURNS RECORD
 LANGUAGE plpgsql
 SET search_path TO public, pg_temp
@@ -16,7 +15,6 @@ END IF;
 
 SELECT
     P.ProcessID,
-    J.Function,
     CASE
         WHEN J.RunAfterTimestamp > now()       THEN J.RunAfterTimestamp
         WHEN J.RunAfterTime      > now()::time THEN now()::date + J.RunAfterTime
@@ -28,7 +26,6 @@ SELECT
     extract(epoch from J.RetryOnError)
 INTO
     RunProcessID,
-    Function,
     _RunAtTime,
     MaxProcesses,
     ConnectionPoolID,
@@ -41,7 +38,7 @@ AND J.Enabled
 AND P.Enabled
 AND (P.BatchJobState IS DISTINCT FROM 'DONE' OR J.IntervalDONE IS NOT NULL)
 AND (now() > J.RunUntilTimestamp OR now()::time > J.RunUntilTime) IS NOT TRUE
-ORDER BY 3 NULLS LAST, 1
+ORDER BY 2 NULLS LAST, 1
 LIMIT 1
 FOR UPDATE OF P;
 IF NOT FOUND THEN
