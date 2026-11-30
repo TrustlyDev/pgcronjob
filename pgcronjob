@@ -30,6 +30,9 @@ my $LISTENName = 'cron.Dispatch()';
 # no-op on it periodically to keep it classified as active. Comfortably
 # under an hour.
 my $LISTENKeepaliveInterval = 15 * 60;
+# The keepalive is sent asynchronously so a dead connection can't block
+# the main loop; give up on it and reconnect if no reply arrives in time.
+my $LISTENKeepaliveTimeout = 30;
 
 sub SQL_Run {
     my $ProcessID = shift;
@@ -75,6 +78,7 @@ $Reset_RunAtTime->execute();
 my $LISTENDatabaseHandle;
 my $LISTENSocketFD;
 my $LISTENLastActivity;
+my $LISTENKeepaliveSentAt;
 my $LISTENLastConnectAttempt;
 my $LISTENReconnectInterval = 10;
 
@@ -86,6 +90,7 @@ sub ConnectLISTEN {
     $LISTENSocketFD = $LISTENDatabaseHandle->{pg_socket};
     $Select->add($LISTENSocketFD);
     $LISTENLastActivity = time();
+    $LISTENKeepaliveSentAt = undef;
     return 1;
 }
 ConnectLISTEN();
@@ -105,6 +110,7 @@ sub ReconnectLISTEN {
         $Select->remove($LISTENSocketFD);
         $LISTENDatabaseHandle = undef;
         $LISTENSocketFD = undef;
+        $LISTENKeepaliveSentAt = undef;
     }
     unless (eval { ConnectLISTEN(); 1 }) {
         tprint("Unable to reconnect LISTEN database handle, retrying in $LISTENReconnectInterval seconds: $@");
@@ -380,11 +386,29 @@ for (;;) {
         # again soon rather than sleeping a full cycle.
         $WakeUpTime = 0;
     }
-    if (defined $LISTENDatabaseHandle && $CurrentTime - $LISTENLastActivity >= $LISTENKeepaliveInterval) {
+    if (defined $LISTENDatabaseHandle && defined $LISTENKeepaliveSentAt) {
+        # pg_ready doesn't block: it just consumes whatever has arrived
+        # on the socket, which can_read() below wakes us up for.
+        my $Ready = eval { $LISTENDatabaseHandle->pg_ready };
+        if (!defined $Ready || $Ready < 0) {
+            ReconnectLISTEN("LISTEN keepalive failed: $@");
+        } elsif ($Ready) {
+            if (eval { $LISTENDatabaseHandle->pg_result; 1 }) {
+                $LISTENLastActivity = time();
+                $LISTENKeepaliveSentAt = undef;
+            } else {
+                ReconnectLISTEN("LISTEN keepalive failed: $@");
+            }
+        } elsif ($CurrentTime - $LISTENKeepaliveSentAt >= $LISTENKeepaliveTimeout) {
+            ReconnectLISTEN("LISTEN keepalive got no reply in $LISTENKeepaliveTimeout seconds");
+        }
+    } elsif (defined $LISTENDatabaseHandle && $CurrentTime - $LISTENLastActivity >= $LISTENKeepaliveInterval) {
         # Re-LISTENing on a channel we're already listening on is a
         # documented no-op server-side; it just generates enough traffic
         # on the wire to keep the connection from looking idle.
-        unless (eval { $LISTENDatabaseHandle->do(qq{LISTEN "$LISTENName"}); $LISTENLastActivity = time(); 1 }) {
+        if (eval { $LISTENDatabaseHandle->do(qq{LISTEN "$LISTENName"}, {pg_async => PG_ASYNC}); 1 }) {
+            $LISTENKeepaliveSentAt = $CurrentTime;
+        } else {
             ReconnectLISTEN("LISTEN keepalive failed: $@");
         }
     }
