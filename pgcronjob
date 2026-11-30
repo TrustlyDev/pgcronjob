@@ -13,26 +13,8 @@ $| = 1;
 
 my @DispatchConnect = ("dbi:Pg:", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
 my @RunConnect      = ("dbi:Pg:", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 0, PrintError => 0, AutoCommit => 1});
-# connect_timeout and tcp_user_timeout (libpq 12+) bound how long
-# (re)connecting or the periodic keepalive query below can block the
-# single-threaded main loop if the network path was silently dropped
-# (no FIN/RST, e.g. NAT/firewall idle eviction): without them, a
-# connect or unacknowledged send only fails after the kernel's TCP
-# timeouts (~2 and ~15 minutes by default). keepalives_* additionally
-# detect a dead connection while it is idle.
-my @LISTENConnect   = ("dbi:Pg:keepalives=1;keepalives_idle=30;keepalives_interval=10;keepalives_count=3;connect_timeout=5;tcp_user_timeout=30000", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
+my @LISTENConnect   = ("dbi:Pg:", '', '', {pg_enable_utf8 => 1, sslmode => 'require', RaiseError => 1, PrintError => 0, AutoCommit => 1});
 my $LISTENName = 'cron.Dispatch()';
-
-# The LISTEN connection sits idle - no bytes sent or received - for as
-# long as there's nothing to notify about, which can easily exceed an
-# hour. Some network paths (e.g. Envoy's default TCP proxy idle
-# timeout) silently drop connections idle for that long, so we send a
-# no-op on it periodically to keep it classified as active. Comfortably
-# under an hour.
-my $LISTENKeepaliveInterval = 15 * 60;
-# The keepalive is sent asynchronously so a dead connection can't block
-# the main loop; give up on it and reconnect if no reply arrives in time.
-my $LISTENKeepaliveTimeout = 30;
 
 sub SQL_Run {
     my $ProcessID = shift;
@@ -53,10 +35,9 @@ my $DispatchDatabaseHandle = DBI->connect(@DispatchConnect) or die "Unable to co
 my $ConnectTime = time() - $StartupTime;
 my $Terminate_All_Backends = $DispatchDatabaseHandle->prepare('SELECT cron.Terminate_All_Backends()');
 my $Reset_RunAtTime        = $DispatchDatabaseHandle->prepare('SELECT cron.Reset_RunAtTime()');
-my $Dispatch               = $DispatchDatabaseHandle->prepare('SELECT D.RunProcessID, J.Function, D.RunInSeconds, D.MaxProcesses, D.ConnectionPoolID, D.RetryOnError FROM cron.Dispatch() AS D LEFT JOIN cron.Processes AS P ON P.ProcessID = D.RunProcessID LEFT JOIN cron.Jobs AS J ON J.JobID = P.JobID');
+my $Dispatch               = $DispatchDatabaseHandle->prepare('SELECT RunProcessID, RunInSeconds, MaxProcesses, ConnectionPoolID, RetryOnError FROM cron.Dispatch()');
 my $Log_Error              = $DispatchDatabaseHandle->prepare('SELECT cron.Log_Error(_ProcessID := $1, _PgBackendPID := $2, _PgErr := $3, _PgErrStr := $4, _PgState := $5, _PerlCallerInfo := $6, _RetryInSeconds := $7)');
 my $Disable_Process        = $DispatchDatabaseHandle->prepare('SELECT cron.Disable_Process(_ProcessID := $1)');
-my $Process_Exists         = $DispatchDatabaseHandle->prepare('SELECT EXISTS (SELECT 1 FROM cron.Processes WHERE ProcessID = $1)');
 $Select->add($DispatchDatabaseHandle->{pg_socket});
 
 unless ($DispatchDatabaseHandle->{pg_user} eq 'pgcronjob') {
@@ -75,50 +56,9 @@ for (;;) {
 }
 $Reset_RunAtTime->execute();
 
-my $LISTENDatabaseHandle;
-my $LISTENSocketFD;
-my $LISTENLastActivity;
-my $LISTENKeepaliveSentAt;
-my $LISTENLastConnectAttempt;
-my $LISTENReconnectInterval = 10;
-
-sub ConnectLISTEN {
-    $LISTENLastConnectAttempt = time();
-    my $DatabaseHandle = DBI->connect(@LISTENConnect) or die "Unable to connect LISTEN database handle";
-    $DatabaseHandle->do(qq{LISTEN "$LISTENName"}) or die "Unable to LISTEN: " . $DatabaseHandle->errstr;
-    $LISTENDatabaseHandle = $DatabaseHandle;
-    $LISTENSocketFD = $LISTENDatabaseHandle->{pg_socket};
-    $Select->add($LISTENSocketFD);
-    $LISTENLastActivity = time();
-    $LISTENKeepaliveSentAt = undef;
-    return 1;
-}
-ConnectLISTEN();
-
-# The database may still be unreachable when we notice the LISTEN
-# connection is gone, so a failed reconnect must not be fatal either.
-# Leave the handle undefined and let the main loop retry every
-# $LISTENReconnectInterval seconds. Jobs keep running on their normal
-# schedule meanwhile; only cron.Schedule() requests to run one early are
-# lost.
-sub ReconnectLISTEN {
-    my $Reason = shift;
-    tprint("$Reason, reconnecting");
-    if (defined $LISTENDatabaseHandle) {
-        # By now libpq may have already closed the socket (e.g. pg_notifies
-        # noticing a dropped connection), making {pg_socket} return -1, so
-        # remove the fd we stored at connect time rather than re-reading it.
-        $Select->remove($LISTENSocketFD);
-        $LISTENDatabaseHandle = undef;
-        $LISTENSocketFD = undef;
-        $LISTENKeepaliveSentAt = undef;
-    }
-    unless (eval { ConnectLISTEN(); 1 }) {
-        tprint("Unable to reconnect LISTEN database handle, retrying in $LISTENReconnectInterval seconds: $@");
-        return 0;
-    }
-    return 1;
-}
+my $LISTENDatabaseHandle = DBI->connect(@LISTENConnect) or die "Unable to connect LISTEN database handle";
+$LISTENDatabaseHandle->do(qq{LISTEN "$LISTENName"}) or die "Unable to LISTEN: " . $LISTENDatabaseHandle->errstr;
+$Select->add($LISTENDatabaseHandle->{pg_socket});
 
 tprint("PgCronJob is now running");
 
@@ -146,32 +86,6 @@ sub FinishDisconnect {
     $Select->remove($Process->{PgSocketFD});
     delete $Process->{PgSocketFD};
     return 1; #OK, finished and disconnected
-}
-
-# ProcessIDs whose cron.Disable_Process() call failed, mapped to when to
-# retry it. Their RunAtTime stays set in cron.Processes, so Dispatch()
-# won't hand them out again; if we just gave up, they would neither run
-# nor be disabled until the daemon restarts.
-my $PendingDisable = {};
-my $DisableRetryInterval = 10;
-
-sub DisableProcess {
-    my $ProcessID = shift;
-    if (eval { $Disable_Process->execute($ProcessID); 1 }) {
-        delete $PendingDisable->{$ProcessID};
-        return 1;
-    }
-    my $PgState = $Disable_Process->state // '';
-    if ($PgState eq 'P0002') {
-        # no_data_found from INTO STRICT: the ProcessID has been deleted
-        # from cron.Processes, so there is nothing left to disable.
-        delete $PendingDisable->{$ProcessID};
-        tprint("ProcessID $ProcessID no longer exists, not disabling it");
-        return 1;
-    }
-    $PendingDisable->{$ProcessID} = time() + $DisableRetryInterval;
-    tprint("Unable to disable ProcessID $ProcessID, retrying in $DisableRetryInterval seconds: PgErr=" . ($Disable_Process->err // '') . " PgState=$PgState");
-    return 0;
 }
 
 # CheckErr checks if a non-true $ReturnValue was due to a database error or not.
@@ -204,11 +118,7 @@ sub CheckErr {
     my $PgErrStr = $Process->{DatabaseHandle}->errstr;
     my $PgState  = $Process->{DatabaseHandle}->state;
 
-    # Logging the error must not itself be allowed to take down the
-    # whole daemon, e.g. if the ProcessID has meanwhile disappeared from
-    # cron.Processes (cron.Log_Error's INSERT would then fail its FK
-    # constraint, or be skipped with a WARNING by newer versions).
-    unless (eval { $Log_Error->execute(
+    $Log_Error->execute(
         $ProcessID,
         $Process->{DatabaseHandle}->{pg_pid},
         $PgErr,
@@ -216,34 +126,18 @@ sub CheckErr {
         $PgState,
         "$FileName line $Line",
         $$RetryOnError
-    ); 1 }) {
-        # Only log error codes: error messages can contain row data.
-        tprint("Unable to log error for ProcessID $ProcessID, continuing anyway: PgErr=" . ($Log_Error->err // '') . " PgState=" . ($Log_Error->state // '') . " (original error: PgErr=$PgErr PgState=$PgState)");
-    }
-
-    # Whether cron.Log_Error succeeded or not says nothing reliable about
-    # whether the ProcessID still exists, so ask explicitly. If we can't
-    # tell (e.g. a transient error), assume it does and handle the job as
-    # usual below, rather than unscheduling a live job.
-    my $ProcessDeleted;
-    unless (eval { $Process_Exists->execute($ProcessID); my ($Exists) = $Process_Exists->fetchrow_array(); $Process_Exists->finish; $ProcessDeleted = !$Exists; 1 }) {
-        tprint("Unable to check whether ProcessID $ProcessID still exists, assuming it does: PgErr=" . ($Process_Exists->err // '') . " PgState=" . ($Process_Exists->state // ''));
-    }
+    );
 
     FinishDisconnect($ProcessID);
 
-    if ($ProcessDeleted) {
-        # Retrying it or trying to disable it would just repeat the same
-        # failure forever, so simply drop it from memory.
-        delete $Processes->{$ProcessID};
-    } elsif ($PgState eq '40P01') {
+    if ($PgState eq '40P01') {
         # deadlock detected, always retry since a deadlock is normal
         $$RunAtTime = time() + 1;
     } elsif (defined $$RetryOnError) {
         $$RunAtTime = time() + $$RetryOnError;
     } else {
         delete $Processes->{$ProcessID};
-        DisableProcess($ProcessID);
+        $Disable_Process->execute($ProcessID);
     }
 
     return 0;
@@ -264,9 +158,8 @@ $SIG{HUP} = \&DumpState;
 for (;;) {
     if (time() > $DispatchTime) {
         $Dispatch->execute();
-        my ($RunProcessID, $Function, $RunInSeconds, $MaxProcesses, $ConnectionPoolID, $RetryOnError) = $Dispatch->fetchrow_array();
+        my ($RunProcessID, $RunInSeconds, $MaxProcesses, $ConnectionPoolID, $RetryOnError) = $Dispatch->fetchrow_array();
         if (defined $RunProcessID) {
-            tprint("Dispatching ProcessID $RunProcessID (" . ($Function // 'unknown function') . ")");
             $Processes->{$RunProcessID} = {
                 RunAtTime        => time() + $RunInSeconds,
                 MaxProcesses     => $MaxProcesses,
@@ -345,75 +238,23 @@ for (;;) {
             }
         }
     }
-    foreach my $ProcessID (keys %{$PendingDisable}) {
-        if ($PendingDisable->{$ProcessID} <= $CurrentTime) {
-            DisableProcess($ProcessID);
+    while (my $NOTIFY = $LISTENDatabaseHandle->pg_notifies) {
+        my ($NOTIFYName, $NOTIFYPID, $NOTIFYPayload) = @$NOTIFY;
+        unless ($NOTIFYName eq $LISTENName && $NOTIFYPayload =~ m/^\d+$/) {
+            die "Unexpected notification $NOTIFYName $NOTIFYPayload";
         }
-    }
-    # The LISTEN connection only carries cron.Schedule() requests to run
-    # an already dispatched process early, so losing it (e.g. a
-    # transient network blip, or the backend being killed for a
-    # certificate rotation) must not take down the whole daemon - we
-    # just reconnect, and jobs keep running on their normal schedule in
-    # the meantime.
-    if (!defined $LISTENDatabaseHandle) {
-        if ($CurrentTime - $LISTENLastConnectAttempt >= $LISTENReconnectInterval && ReconnectLISTEN("LISTEN connection is down")) {
-            $WakeUpTime = 0;
+        my $ProcessID = $NOTIFYPayload;
+        if (!defined $Processes->{$ProcessID}) {
+            # This could happen because notifications can be delayed
+            # for an arbitrary amount of time.
+            next;
         }
-    } elsif (!eval {
-        while (my $NOTIFY = $LISTENDatabaseHandle->pg_notifies) {
-            my ($NOTIFYName, $NOTIFYPID, $NOTIFYPayload) = @$NOTIFY;
-            unless ($NOTIFYName eq $LISTENName && $NOTIFYPayload =~ m/^\d+$/) {
-                die "Unexpected notification $NOTIFYName $NOTIFYPayload";
-            }
-            my $ProcessID = $NOTIFYPayload;
-            if (!defined $Processes->{$ProcessID}) {
-                # This could happen because notifications can be delayed
-                # for an arbitrary amount of time.
-                next;
-            }
-            if ($Processes->{$ProcessID}->{RunAtTime} > 0) {
-                $Processes->{$ProcessID}->{RunAtTime} = $CurrentTime;
-                $WakeUpTime = $CurrentTime;
-            } else {
-                $Processes->{$ProcessID}->{RunASAP} = 1;
-                $WakeUpTime = 0;
-            }
-        }
-        1;
-    }) {
-        ReconnectLISTEN("LISTEN connection error: $@");
-        # A NOTIFY sent while the connection was down is lost: Dispatch()
-        # only hands out processes that aren't already running or
-        # scheduled here, so the job will run at its next normal interval
-        # instead. Recovering it would mean running every waiting job
-        # early, so we accept that.
-        $WakeUpTime = 0;
-    }
-    if (defined $LISTENDatabaseHandle && defined $LISTENKeepaliveSentAt) {
-        # pg_ready doesn't block: it just consumes whatever has arrived
-        # on the socket, which can_read() below wakes us up for.
-        my $Ready = eval { $LISTENDatabaseHandle->pg_ready };
-        if (!defined $Ready || $Ready < 0) {
-            ReconnectLISTEN("LISTEN keepalive failed: $@");
-        } elsif ($Ready) {
-            if (eval { $LISTENDatabaseHandle->pg_result; 1 }) {
-                $LISTENLastActivity = time();
-                $LISTENKeepaliveSentAt = undef;
-            } else {
-                ReconnectLISTEN("LISTEN keepalive failed: $@");
-            }
-        } elsif ($CurrentTime - $LISTENKeepaliveSentAt >= $LISTENKeepaliveTimeout) {
-            ReconnectLISTEN("LISTEN keepalive got no reply in $LISTENKeepaliveTimeout seconds");
-        }
-    } elsif (defined $LISTENDatabaseHandle && $CurrentTime - $LISTENLastActivity >= $LISTENKeepaliveInterval) {
-        # Re-LISTENing on a channel we're already listening on is a
-        # documented no-op server-side; it just generates enough traffic
-        # on the wire to keep the connection from looking idle.
-        if (eval { $LISTENDatabaseHandle->do(qq{LISTEN "$LISTENName"}, {pg_async => PG_ASYNC}); 1 }) {
-            $LISTENKeepaliveSentAt = $CurrentTime;
+        if ($Processes->{$ProcessID}->{RunAtTime} > 0) {
+            $Processes->{$ProcessID}->{RunAtTime} = $CurrentTime;
+            $WakeUpTime = $CurrentTime;
         } else {
-            ReconnectLISTEN("LISTEN keepalive failed: $@");
+            $Processes->{$ProcessID}->{RunASAP} = 1;
+            $WakeUpTime = 0;
         }
     }
     $CurrentTime = time();
