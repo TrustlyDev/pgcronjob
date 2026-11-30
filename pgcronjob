@@ -98,8 +98,9 @@ ConnectLISTEN();
 # The database may still be unreachable when we notice the LISTEN
 # connection is gone, so a failed reconnect must not be fatal either.
 # Leave the handle undefined and let the main loop retry every
-# $LISTENReconnectInterval seconds, relying on Dispatch() polling
-# meanwhile.
+# $LISTENReconnectInterval seconds. Jobs keep running on their normal
+# schedule meanwhile; only cron.Schedule() requests to run one early are
+# lost.
 sub ReconnectLISTEN {
     my $Reason = shift;
     tprint("$Reason, reconnecting");
@@ -349,11 +350,12 @@ for (;;) {
             DisableProcess($ProcessID);
         }
     }
-    # The LISTEN connection is just a low-latency nice-to-have on top of
-    # the regular polling Dispatch() above, so losing it (e.g. a
+    # The LISTEN connection only carries cron.Schedule() requests to run
+    # an already dispatched process early, so losing it (e.g. a
     # transient network blip, or the backend being killed for a
     # certificate rotation) must not take down the whole daemon - we
-    # just reconnect and keep polling in the meantime.
+    # just reconnect, and jobs keep running on their normal schedule in
+    # the meantime.
     if (!defined $LISTENDatabaseHandle) {
         if ($CurrentTime - $LISTENLastConnectAttempt >= $LISTENReconnectInterval && ReconnectLISTEN("LISTEN connection is down")) {
             $WakeUpTime = 0;
@@ -381,9 +383,11 @@ for (;;) {
         1;
     }) {
         ReconnectLISTEN("LISTEN connection error: $@");
-        # We may have missed a NOTIFY while reconnecting; the regular
-        # Dispatch() polling above will catch up on its own, but wake up
-        # again soon rather than sleeping a full cycle.
+        # A NOTIFY sent while the connection was down is lost: Dispatch()
+        # only hands out processes that aren't already running or
+        # scheduled here, so the job will run at its next normal interval
+        # instead. Recovering it would mean running every waiting job
+        # early, so we accept that.
         $WakeUpTime = 0;
     }
     if (defined $LISTENDatabaseHandle && defined $LISTENKeepaliveSentAt) {
