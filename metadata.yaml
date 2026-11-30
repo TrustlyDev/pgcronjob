@@ -1,0 +1,6 @@
+schemaVersion: 1
+owner: "team-gluepay-core"
+platform: unknown
+projects:
+  - name: "pgcronjob"
+    namespace: "trustlyplatform"
