@@ -53,6 +53,7 @@ my $Reset_RunAtTime        = $DispatchDatabaseHandle->prepare('SELECT cron.Reset
 my $Dispatch               = $DispatchDatabaseHandle->prepare('SELECT RunProcessID, Function, RunInSeconds, MaxProcesses, ConnectionPoolID, RetryOnError FROM cron.Dispatch()');
 my $Log_Error              = $DispatchDatabaseHandle->prepare('SELECT cron.Log_Error(_ProcessID := $1, _PgBackendPID := $2, _PgErr := $3, _PgErrStr := $4, _PgState := $5, _PerlCallerInfo := $6, _RetryInSeconds := $7)');
 my $Disable_Process        = $DispatchDatabaseHandle->prepare('SELECT cron.Disable_Process(_ProcessID := $1)');
+my $Process_Exists         = $DispatchDatabaseHandle->prepare('SELECT EXISTS (SELECT 1 FROM cron.Processes WHERE ProcessID = $1)');
 $Select->add($DispatchDatabaseHandle->{pg_socket});
 
 unless ($DispatchDatabaseHandle->{pg_user} eq 'pgcronjob') {
@@ -199,8 +200,7 @@ sub CheckErr {
     # Logging the error must not itself be allowed to take down the
     # whole daemon, e.g. if the ProcessID has meanwhile disappeared from
     # cron.Processes (cron.Log_Error's INSERT would then fail its FK
-    # constraint).
-    my $ProcessDeleted;
+    # constraint, or be skipped with a WARNING by newer versions).
     unless (eval { $Log_Error->execute(
         $ProcessID,
         $Process->{DatabaseHandle}->{pg_pid},
@@ -210,12 +210,17 @@ sub CheckErr {
         "$FileName line $Line",
         $$RetryOnError
     ); 1 }) {
-        # 23503 = foreign_key_violation, i.e. the ProcessID has been
-        # deleted from cron.Processes. Any other failure (timeout, lock,
-        # deadlock, ...) is transient, so handle the job as usual below.
         # Only log error codes: error messages can contain row data.
-        $ProcessDeleted = ($Log_Error->state // '') eq '23503';
         tprint("Unable to log error for ProcessID $ProcessID, continuing anyway: PgErr=" . ($Log_Error->err // '') . " PgState=" . ($Log_Error->state // '') . " (original error: PgErr=$PgErr PgState=$PgState)");
+    }
+
+    # Whether cron.Log_Error succeeded or not says nothing reliable about
+    # whether the ProcessID still exists, so ask explicitly. If we can't
+    # tell (e.g. a transient error), assume it does and handle the job as
+    # usual below, rather than unscheduling a live job.
+    my $ProcessDeleted;
+    unless (eval { $Process_Exists->execute($ProcessID); my ($Exists) = $Process_Exists->fetchrow_array(); $Process_Exists->finish; $ProcessDeleted = !$Exists; 1 }) {
+        tprint("Unable to check whether ProcessID $ProcessID still exists, assuming it does: PgErr=" . ($Process_Exists->err // '') . " PgState=" . ($Process_Exists->state // ''));
     }
 
     FinishDisconnect($ProcessID);
