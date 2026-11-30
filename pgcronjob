@@ -229,6 +229,7 @@ for (;;) {
         $Dispatch->execute();
         my ($RunProcessID, $RunInSeconds, $MaxProcesses, $ConnectionPoolID, $RetryOnError) = $Dispatch->fetchrow_array();
         if (defined $RunProcessID) {
+            tprint("Dispatching ProcessID $RunProcessID");
             $Processes->{$RunProcessID} = {
                 RunAtTime        => time() + $RunInSeconds,
                 MaxProcesses     => $MaxProcesses,
