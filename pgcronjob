@@ -48,7 +48,7 @@ my $DispatchDatabaseHandle = DBI->connect(@DispatchConnect) or die "Unable to co
 my $ConnectTime = time() - $StartupTime;
 my $Terminate_All_Backends = $DispatchDatabaseHandle->prepare('SELECT cron.Terminate_All_Backends()');
 my $Reset_RunAtTime        = $DispatchDatabaseHandle->prepare('SELECT cron.Reset_RunAtTime()');
-my $Dispatch               = $DispatchDatabaseHandle->prepare('SELECT RunProcessID, RunInSeconds, MaxProcesses, ConnectionPoolID, RetryOnError FROM cron.Dispatch()');
+my $Dispatch               = $DispatchDatabaseHandle->prepare('SELECT RunProcessID, Function, RunInSeconds, MaxProcesses, ConnectionPoolID, RetryOnError FROM cron.Dispatch()');
 my $Log_Error              = $DispatchDatabaseHandle->prepare('SELECT cron.Log_Error(_ProcessID := $1, _PgBackendPID := $2, _PgErr := $3, _PgErrStr := $4, _PgState := $5, _PerlCallerInfo := $6, _RetryInSeconds := $7)');
 my $Disable_Process        = $DispatchDatabaseHandle->prepare('SELECT cron.Disable_Process(_ProcessID := $1)');
 $Select->add($DispatchDatabaseHandle->{pg_socket});
@@ -227,9 +227,9 @@ $SIG{HUP} = \&DumpState;
 for (;;) {
     if (time() > $DispatchTime) {
         $Dispatch->execute();
-        my ($RunProcessID, $RunInSeconds, $MaxProcesses, $ConnectionPoolID, $RetryOnError) = $Dispatch->fetchrow_array();
+        my ($RunProcessID, $Function, $RunInSeconds, $MaxProcesses, $ConnectionPoolID, $RetryOnError) = $Dispatch->fetchrow_array();
         if (defined $RunProcessID) {
-            tprint("Dispatching ProcessID $RunProcessID");
+            tprint("Dispatching ProcessID $RunProcessID ($Function)");
             $Processes->{$RunProcessID} = {
                 RunAtTime        => time() + $RunInSeconds,
                 MaxProcesses     => $MaxProcesses,
